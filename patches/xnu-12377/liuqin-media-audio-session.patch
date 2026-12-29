@@ -1,35 +1,104 @@
 diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c	2026-12-16 19:01:31
-+++ b/bsd/kern/kern_exec.c	2026-12-19 07:44:57
-@@ -6897,6 +6897,34 @@
++++ b/bsd/kern/kern_exec.c	2026-12-26 23:55:00
+@@ -6897,6 +6897,103 @@
  		imgp->ip_envc++;
  	}
  
-+	/* Liuqin media audio-session compatibility (v13-media5): inject
-+	 * LiuqinAudioSession.dylib into WebKit GPU / mediaplaybackd / MobileSafari
-+	 * so LongFormAudio/LongFormVideo routes through ShengAudio.driver and
-+	 * preferredIOBufferDuration is clamped to <= 1024/48000s (21.33 ms).
++	/* Liuqin media audio-session & SpringBoard fullscreen compatibility: inject
++	 * LiuqinAudioSession.dylib into WebKit GPU / mediaplaybackd / MobileSafari,
++	 * SpringBoard, and all third-party user apps under /var/containers/Bundle/Application/
++	 * so LongFormAudio routes through ShengAudio.driver, preferredIOBufferDuration is
++	 * clamped to <= 1024/48000s (21.33 ms), and third-party iPad apps fill 1800x2880.
++	 * Safely merges existing DYLD_INSERT_LIBRARIES via colon-append.
 +	 * Opt-out: liuqin-longform-route=1. */
-+	if (imgp->ip_ndp != NULL && imgp->ip_ndp->ni_cnd.cn_nameptr != NULL) {
-+		const char *lq_name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++	{
 +		uint32_t lq_native = 0;
 +		PE_parse_boot_argn("liuqin-longform-route", &lq_native, sizeof(lq_native));
-+		if (!lq_native &&
-+		    (strcmp(lq_name, "com.apple.WebKit.GPU") == 0 ||
-+		     strcmp(lq_name, "GPUExtension") == 0 ||
-+		     strcmp(lq_name, "mediaplaybackd") == 0 ||
-+		     strcmp(lq_name, "MobileSafari") == 0)) {
-+			static const char lq_inj[] = "DYLD_INSERT_LIBRARIES=/usr/lib/LiuqinAudioSession.dylib";
-+			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(lq_inj), UIO_SYSSPACE, TRUE);
-+			if (error) {
-+				goto bad;
++		const char *lq_name = (imgp->ip_ndp != NULL && imgp->ip_ndp->ni_cnd.cn_nameptr != NULL) ?
++		    imgp->ip_ndp->ni_cnd.cn_nameptr : NULL;
++		const char *lq_exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		bool lq_match = false;
++		if (!lq_native) {
++			if (lq_name != NULL &&
++			    (strcmp(lq_name, "com.apple.WebKit.GPU") == 0 ||
++			     strcmp(lq_name, "GPUExtension") == 0 ||
++			     strcmp(lq_name, "mediaplaybackd") == 0 ||
++			     strcmp(lq_name, "MobileSafari") == 0 ||
++			     strcmp(lq_name, "SpringBoard") == 0)) {
++				lq_match = true;
++			} else if (lq_exec_path != NULL &&
++			    (strncmp(lq_exec_path, "/private/var/containers/Bundle/Application/", 43) == 0 ||
++			     strncmp(lq_exec_path, "/var/containers/Bundle/Application/", 35) == 0)) {
++				lq_match = true;
 +			}
-+			if (imgp->ip_argspace < new_ptr_size) {
-+				error = E2BIG;
-+				goto bad;
++		}
++		if (lq_match &&
++		    !((imgp->ip_vattr->va_mode | imgp->ip_origvattr->va_mode) & (VSUID | VSGID))) {
++			static const char lq_lib[] = "/usr/lib/LiuqinAudioSession.dylib";
++			static const char lq_prefix[] = "DYLD_INSERT_LIBRARIES=";
++			const size_t lq_key_len = sizeof(lq_prefix) - 1;
++			const size_t lq_lib_len = sizeof(lq_lib) - 1;
++			vnode_t lq_dvp = NULLVP;
++			bool lq_is_reg = false;
++			if (vnode_lookup(lq_lib, 0, &lq_dvp, imgp->ip_vfs_context) == 0) {
++				lq_is_reg = vnode_isreg(lq_dvp);
++				vnode_put(lq_dvp);
 +			}
-+			imgp->ip_argspace -= new_ptr_size;
-+			imgp->ip_envc++;
++			if (lq_is_reg) {
++				bool lq_present = false;
++				for (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {
++					size_t slen = strlen(cur);
++					if (strncmp(cur, lq_prefix, lq_key_len) == 0 &&
++					    strnstr(cur + lq_key_len, lq_lib, slen - lq_key_len) != NULL) {
++						lq_present = true;
++						break;
++					}
++					cur += slen + 1;
++				}
++				if (!lq_present) {
++					const size_t cap = (size_t)(imgp->ip_strendp - imgp->ip_endargv) +
++					    sizeof(lq_prefix) + lq_lib_len + 2;
++					char *val = kalloc_data(cap, Z_WAITOK);
++					if (val == NULL) {
++						error = ENOMEM;
++						goto bad;
++					}
++					memcpy(val, lq_prefix, sizeof(lq_prefix));
++					char *entry = imgp->ip_endargv;
++					while (entry < imgp->ip_strendp) {
++						const size_t sz = strlen(entry) + 1;
++						if (strncmp(entry, lq_prefix, lq_key_len) != 0) {
++							entry += sz;
++							continue;
++						}
++						if (val[lq_key_len] != '\0' && entry[lq_key_len] != '\0') {
++							strlcat(val, ":", cap);
++						}
++						strlcat(val, entry + lq_key_len, cap);
++						memmove(entry, entry + sz, (size_t)(imgp->ip_strendp - entry) - sz);
++						imgp->ip_strendp -= sz;
++						imgp->ip_strspace += sz;
++						imgp->ip_argspace += sz + new_ptr_size;
++						imgp->ip_envc--;
++					}
++					if (val[lq_key_len] != '\0') {
++						strlcat(val, ":", cap);
++					}
++					strlcat(val, lq_lib, cap);
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(val), UIO_SYSSPACE, TRUE);
++					kfree_data(val, cap);
++					if (error) {
++						goto bad;
++					}
++					if (imgp->ip_argspace < new_ptr_size) {
++						error = E2BIG;
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++			}
 +		}
 +	}
 +
@@ -38,37 +107,73 @@ diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = E2BIG;
 diff -ruN a/security/mac_base.c b/security/mac_base.c
 --- a/security/mac_base.c	2026-12-16 19:01:34
-+++ b/security/mac_base.c	2026-12-19 07:44:57
-@@ -88,7 +88,20 @@
++++ b/security/mac_base.c	2026-12-26 23:55:00
+@@ -88,7 +88,57 @@
  #include <sys/proc_internal.h>
  #include <sys/kauth.h>
  #include <sys/sysproto.h>
++#include <kern/kalloc.h>
++#include <sys/vnode.h>
 +#include <pexpert/pexpert.h>
  
 +static bool
-+liuqin_is_media_inj_proc(const char *name)
++liuqin_is_user_app_path(const char *path)
 +{
-+	if (name == NULL) {
++	if (path == NULL) {
 +		return false;
 +	}
-+	return strcmp(name, "com.apple.WebKit.GPU") == 0 ||
-+	       strcmp(name, "GPUExtension") == 0 ||
-+	       strcmp(name, "mediaplaybackd") == 0 ||
-+	       strcmp(name, "MobileSafari") == 0;
++	return strncmp(path, "/private/var/containers/Bundle/Application/", 43) == 0 ||
++	       strncmp(path, "/var/containers/Bundle/Application/", 35) == 0;
++}
++
++static bool
++liuqin_is_media_inj_proc(proc_t p)
++{
++	if (p == NULL) {
++		return false;
++	}
++	const char *name = proc_best_name(p);
++	if (name != NULL &&
++	    (strcmp(name, "com.apple.WebKit.GPU") == 0 ||
++	     strcmp(name, "GPUExtension") == 0 ||
++	     strcmp(name, "mediaplaybackd") == 0 ||
++	     strcmp(name, "MobileSafari") == 0 ||
++	     strcmp(name, "SpringBoard") == 0)) {
++		return true;
++	}
++	vnode_t vp = NULLVP;
++	proc_lock(p);
++	if (p->p_textvp != NULLVP && vnode_getwithref(p->p_textvp) == 0) {
++		vp = p->p_textvp;
++	}
++	proc_unlock(p);
++	if (vp == NULLVP) {
++		return false;
++	}
++	int path_len = MAXPATHLEN;
++	char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	bool matched = false;
++	if (path != NULL) {
++		if (vn_getpath(vp, path, &path_len) == 0) {
++			matched = liuqin_is_user_app_path(path);
++		}
++		kfree_data(path, MAXPATHLEN);
++	}
++	vnode_put(vp);
++	return matched;
 +}
 +
  #include <mach/exception_types.h>
  #include <mach/vm_types.h>
  #include <mach/vm_prot.h>
-@@ -1614,6 +1627,24 @@
+@@ -1614,6 +1665,23 @@
  	}
  
  done:
 +	if (uap->call == 0x5a && strcmp(target, "AMFI") == 0) {
-+		const char *lq_pname = proc_best_name(p);
 +		uint32_t lq_native = 0;
 +		PE_parse_boot_argn("liuqin-longform-route", &lq_native, sizeof(lq_native));
-+		if (!lq_native && liuqin_is_media_inj_proc(lq_pname) && error == 0) {
++		if (!lq_native && error == 0 && liuqin_is_media_inj_proc(p)) {
 +			struct {
 +				uint64_t input_flags;
 +				user_addr_t output_flags;

@@ -297,7 +297,7 @@ unique_chip_id = "required"
 "region-info" = "CH/A"
 "regulatory-model-number" = "23046RP50C"
 
-# Product artwork traits match the stock iPad17,3 (iPad Pro 13-inch M5) DeviceTree
+# Product artwork traits match the stock iPad17,3 (J820AP) DeviceTree
 # from 24A446 (idiom=pad, subtype=2752, scale=2, fallback=iPad16,5, dynamic-displaymode=0);
 # artwork-display-gamut stays sRGB because the software GPU path scans out 8-bit BGRA.
 [adt.product.string]
@@ -307,8 +307,8 @@ artwork-display-gamut = "sRGB"
 artwork-device-idiom = "pad"
 artwork-dynamic-displaymode = "0"
 compatible-device-fallback = "iPad16,5"
-"product-name" = "iPad Pro 13-inch (M5)"
-"product-description" = "iPad Pro 13-inch (M5)"
+"product-name" = "Xiaomi Pad 6 Pro"
+"product-description" = "Xiaomi Pad 6 Pro"
 
 [adt.product.u32]
 thin-bezel = 1
