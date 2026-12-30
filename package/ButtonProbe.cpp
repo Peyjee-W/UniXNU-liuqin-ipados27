@@ -168,11 +168,13 @@ void buttonsIrq(void *) {
 uint32_t pressed() {
     uint8_t pon = 0, gpio = 0xff;
     uint32_t mask = 0;
+    // liuqin routes the corner-adjacent rocker key to PON RESIN and the far key to PMIC GPIO6;
+    // map them to match iPad17,3 portrait layout so iPadOS dynamic volume orientation stays intuitive.
     if (gPon >= 0 && !br_read8(gObs.va, &gArb, gPon, kRtSts, &pon)) {
         if (pon & kPowerBit) mask |= kReportPower;
-        if (pon & kResinBit) mask |= kReportVolumeDown;
+        if (pon & kResinBit) mask |= kReportVolumeUp;
     }
-    if (gGpio >= 0 && !br_read8(gObs.va, &gArb, gGpio, kRtSts, &gpio) && !(gpio & kGpioBit)) mask |= kReportVolumeUp;
+    if (gGpio >= 0 && !br_read8(gObs.va, &gArb, gGpio, kRtSts, &gpio) && !(gpio & kGpioBit)) mask |= kReportVolumeDown;
     return mask;
 }
 
