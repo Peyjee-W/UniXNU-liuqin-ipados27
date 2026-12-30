@@ -1,0 +1,73 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -159,6 +159,30 @@ __attribute__((constructor)) static void installAbortProbe() {
+  action.sa_sigaction = abortProbe; action.sa_flags = SA_SIGINFO;
+  sigaction(SIGABRT, &action, nullptr); sigaction(SIGSEGV, &action, nullptr); sigaction(SIGBUS, &action, nullptr);
+ }
++static bool isWeatherProcess() {
++ static const bool weather=[] {
++  const char *name=getprogname();
++  return name && strstr(name,"Weather")!=nullptr;
++ }();
++ return weather;
++}
++static bool isXr10PixelFormat(uint64_t format) {
++ return format>=552 && format<=555;
++}
++static uint64_t remapWeatherXr10(uint64_t format) {
++ return (isWeatherProcess() && isXr10PixelFormat(format))?(uint64_t)MTLPixelFormatRGBA16Float:format;
++}
++static void (*gOrigMetalLayerSetPixelFormat)(id,SEL,MTLPixelFormat);
++static void nbWeatherSetPixelFormat(id self,SEL _cmd,MTLPixelFormat format) {
++ gOrigMetalLayerSetPixelFormat(self,_cmd,(MTLPixelFormat)remapWeatherXr10((uint64_t)format));
++}
++__attribute__((constructor)) static void installWeatherXr10Hook() {
++ if(!isWeatherProcess())return;
++ Class layerCls=objc_getClass("CAMetalLayer");
++ Method m=layerCls?class_getInstanceMethod(layerCls,@selector(setPixelFormat:)):nullptr;
++ if(!m)return;
++ gOrigMetalLayerSetPixelFormat=(void (*)(id,SEL,MTLPixelFormat))method_setImplementation(m,(IMP)nbWeatherSetPixelFormat);
++}
+ static uint64_t gRegistryID;
+ static NSString *gName;
+ static void (*gMissing)(const char *, const char *);
+@@ -1605,9 +1629,11 @@ static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length)
+ @property(nonatomic,copy) NSString *name;
+ @property(nonatomic) MTLDataType type;
+ @property(nonatomic) NSUInteger index;
+-@property(nonatomic,getter=isRequired) BOOL required;
++@property(nonatomic) BOOL required;
++- (BOOL)isRequired;
+ @end
+ @implementation NBFunctionConstant
++- (BOOL)isRequired {return _required;}
+ @end
+ @interface NBFunctionAttribute : NSObject
+ @property(nonatomic,copy) NSString *name;
+@@ -4038,7 +4064,7 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *
+  p->fragment_private_linked=p->linked[3].data();p->fragment_private_linked_count=p->linked[3].size();
+  for(unsigned i=0;i<8;i++) {
+   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
+-  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
++  p->colors[i]={remapWeatherXr10((uint64_t)a.pixelFormat),(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
+       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
+  }
+  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=singleSample()?1:d.rasterSampleCount;
+@@ -4732,6 +4758,7 @@ static void reportUnreadableLibrary(NSString *path) {
+ }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
++ descriptor.format=remapWeatherXr10(descriptor.format);
+  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
+  if(gLogTextures && textureLogTurn())
+   GLOG(@"native-metal: texture-log %llu texture %llux%llu fmt %llu type %llu levels %llu usage %llx options %llx %s",
+@@ -5032,7 +5059,7 @@ static void reportUnreadableLibrary(NSString *path) {
+  if(!tile){if(error)*error=nbError(@"tile pipeline: foreign or missing tile function");return nil;}
+  NmbTilePipelineDescriptor p={};
+  p.tile=tile.handle;
+- for(unsigned i=0;i<8;i++)p.formats[i]=d.colorAttachments[i].pixelFormat;
++ for(unsigned i=0;i<8;i++)p.formats[i]=remapWeatherXr10(d.colorAttachments[i].pixelFormat);
+  p.samples=singleSample()?1:d.rasterSampleCount;
+  p.threadgroup_matches_tile=d.threadgroupSizeMatchesTileSize;
+  p.max_threads=d.maxTotalThreadsPerThreadgroup;
