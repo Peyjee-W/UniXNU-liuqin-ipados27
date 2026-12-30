@@ -42,6 +42,9 @@ static ShengAudioControl *gControl;
 static int16_t *gOut, *gIn;
 static UInt32 gIoUsers;
 static Float32 gVolume = 1.0f;   // the volume control's scalar (slider position)
+enum { kPropBufferFrameSize = 'fsiz', kPropBufferFrameSizeRange = 'fsz#' };
+static const UInt32 kMinBufferFrames = 256u, kMaxBufferFrames = 1024u;
+static UInt32 gBufferFrames = SHENG_AUDIO_PERIOD_FRAMES;
 static Float64 gHostTicksPerFrame;
 static void setHostClock(void);
 
@@ -197,7 +200,7 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
     *out = (o == kVolume && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
            ((o == kOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat ||
                                                      a->mSelector == kAudioStreamPropertyIsActive)) ||
-           (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate);
+           (o == kDevice && (a->mSelector == kAudioDevicePropertyNominalSampleRate || a->mSelector == kPropBufferFrameSize));
     return HasProperty(d, o, pid, a) ? 0 : kAudioHardwareUnknownPropertyError;
 }
 
@@ -231,6 +234,20 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
     }
     if (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate)
         return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
+    if (o == kDevice && a->mSelector == kPropBufferFrameSize) {
+        if (size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+        UInt32 req = *(const UInt32 *)data;
+        if (req < kMinBufferFrames) req = kMinBufferFrames;
+        if (req > kMaxBufferFrames) req = kMaxBufferFrames;
+        if (req != gBufferFrames) {
+            gBufferFrames = req;
+            if (gHost) {
+                AudioObjectPropertyAddress changed = {kPropBufferFrameSize, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+                gHost->PropertiesChanged(gHost, kDevice, 1, &changed);
+            }
+        }
+        return 0;
+    }
     // The audio server turns streams it does not use off and on (i530); both streams stay running, so this only acknowledges it.
     if ((o == kOutStream || o == kInStream) && a->mSelector == kAudioStreamPropertyIsActive) return size >= sizeof(UInt32) ? 0 : kAudioHardwareBadPropertySizeError;
     return kAudioHardwareUnknownPropertyError;
@@ -332,6 +349,8 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertySafetyOffset: REPLY(UInt32, latencyFrames() + 2 * SHENG_AUDIO_PERIOD_FRAMES);
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
+        case kPropBufferFrameSize: REPLY(UInt32, gBufferFrames);
+        case kPropBufferFrameSizeRange: REPLY(AudioValueRange, ((AudioValueRange){(Float64)kMinBufferFrames, (Float64)kMaxBufferFrames}));
         case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
         case kAudioDevicePropertyZeroTimeStampPeriod: REPLY(UInt32, kZeroPeriod);
         case kAudioDevicePropertyClockIsStable: REPLY(UInt32, 1);
