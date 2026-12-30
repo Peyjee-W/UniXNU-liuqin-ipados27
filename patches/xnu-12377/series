@@ -33,3 +33,4 @@ iokit-platform-serial-string.patch
 liuqin-slpi-sensors-bridge.patch
 liuqin-image4-txm-stub.patch
 vm-wechat-4k-trampoline.patch
+liuqin-iconservices-memlimit-floor.patch

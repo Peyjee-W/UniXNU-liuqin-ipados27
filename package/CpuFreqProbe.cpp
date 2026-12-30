@@ -70,7 +70,9 @@ volatile uint32_t native_cpufreq_ramp[9];
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
+extern uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swap_accepted_count __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 uint64_t sheng_cpu_idle_mach(int cpu);
 }
@@ -200,6 +202,7 @@ struct Levels {
 };
 Levels gLevels[3];
 uint32_t gFloorKHz;
+uint32_t gEFloorKHz;
 unsigned gBoostMs, gFrameMs, gFramePct;
 
 void buildLevels(unsigned d) {
@@ -239,10 +242,21 @@ void governorThread(void *, wait_result_t) {
     bool ready[3] = {};
     uint64_t boostAbs = 0, boostEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
-    uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
+    auto hidActivity = [&]() -> uint32_t {
+        if (!&native_hid_input_events) return 0;
+        return native_hid_input_events[6] + native_hid_input_events[4] + native_hid_input_events[5];
+    };
+    auto frameActivity = [&]() -> uint32_t {
+        uint32_t count = 0;
+        if (&native_adreno_submit_count) count += native_adreno_submit_count();
+        else if (&native_adreno_method_stats) count += native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];
+        if (&native_legacy_swap_accepted_count) count += native_legacy_swap_accepted_count;
+        return count;
+    };
+    uint32_t touches = hidActivity();
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
-    uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
+    uint32_t submits = frameActivity(), recent = 0;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
     uint32_t full[3] = {}, late[3] = {};
@@ -253,13 +267,16 @@ void governorThread(void *, wait_result_t) {
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
-        if (!screenOff && boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
-            touches = native_hid_input_events[6];
-            if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
-            boostEnd = t + boostAbs;
+        if (!screenOff && boostAbs && &native_hid_input_events) {
+            const uint32_t nowHid = hidActivity();
+            if (nowHid != touches) {
+                touches = nowHid;
+                if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
+                boostEnd = t + boostAbs;
+            }
         }
-        if (!screenOff && frameAbs && &native_adreno_method_stats) {
-            const uint32_t now = native_adreno_method_stats[5][0];
+        if (!screenOff && frameAbs && (&native_adreno_submit_count || &native_adreno_method_stats || &native_legacy_swap_accepted_count)) {
+            const uint32_t now = frameActivity();
             recent = ((recent << 1) | (now != submits)) & 15;
             submits = now;
             if (__builtin_popcount(recent) >= 2) {
@@ -298,8 +315,8 @@ void governorThread(void *, wait_result_t) {
                 ready[d] = true;
             }
             unsigned want = l.count - 1;
-            if (busy[d] < 900) {
-                const uint64_t need = l.khz[cur[d]] * busy[d] * 125 / 100000;
+            if (busy[d] < 750) {
+                const uint64_t need = l.khz[cur[d]] * busy[d] * 150 / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
@@ -318,15 +335,20 @@ void governorThread(void *, wait_result_t) {
                     fullState[d] += stateKHz / 1000;
                 }
             }
-            if (framing)
-                while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[l.count - 1] * gFramePct) ++want;
-            if (d > 0) {
-                quiet[d] = busy[d] < 100 ? quiet[d] + 1 : 0;
-                if (screenOff) {
-                    want = 0;
-                } else if (boost) want = l.count - 1;
-                else if (quiet[d] < 12)
-                    while (want + 1 < l.count && l.khz[want] * 2 < l.khz[l.count - 1]) ++want;
+            if (screenOff) {
+                want = 0;
+                if (d > 0) quiet[d] = 0;
+            } else {
+                if (framing || (boost && d == 0))
+                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[l.count - 1] * gFramePct) ++want;
+                if (d > 0) {
+                    quiet[d] = busy[d] < 100 ? quiet[d] + 1 : 0;
+                    if (boost) want = l.count - 1;
+                    else if (quiet[d] < 12)
+                        while (want + 1 < l.count && l.khz[want] * 2 < l.khz[l.count - 1]) ++want;
+                } else if (gEFloorKHz && l.khz[l.count - 1] >= 1500000) {
+                    while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
+                }
             }
             if (&native_thermal_cap && native_thermal_cap[0]) {
                 const unsigned top = thermal_cap_top(native_thermal_cap[0], l.count);
@@ -387,7 +409,7 @@ extern "C" void sheng_cpufreq_poll(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 1000, frameMs = 300, framePct = 60;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 1000, frameMs = 300, framePct = 60, eFloorMHz = 691;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
@@ -398,6 +420,8 @@ extern "C" void sheng_cpufreq_probe(void) {
     gFrameMs = frameMs;
     gFramePct = framePct > 100 ? 100 : framePct;
     gFloorKHz = minMHz * 1000;
+    PE_parse_boot_argn("cpufreq-efloor", &eFloorMHz, sizeof(eFloorMHz));
+    gEFloorKHz = eFloorMHz * 1000;
     if (!mode || gLock) return;
     gLock = IOLockAlloc();
     if (!gLock) return;

@@ -1,0 +1,27 @@
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -3322,6 +3322,23 @@ memstat_set_memlimits_locked(proc_t p, int32_t active_limit,
+ 		options |= MEMLIMIT_INACTIVE_FATAL;
+ 	}
+ 
++	/*
++	 * iconservicesagent renders icons on CPU on liuqin and exceeds its stock
++	 * 15 MB Jetsam limit, causing a crash/restart storm. Enforce a 96 MB floor
++	 * so launchd/runningboardd cannot push it back down to 15 MB.
++	 */
++	const char *memstat_name = proc_best_name(p);
++	if (memstat_name != NULL &&
++	    (strcmp(memstat_name, "iconservicesagent") == 0 ||
++	     strcmp(memstat_name, "iconservicesagen") == 0)) {
++		if (active_limit > 0 && active_limit < 96) {
++			active_limit = 96;
++		}
++		if (inactive_limit > 0 && inactive_limit < 96) {
++			inactive_limit = 96;
++		}
++	}
++
+ 	memorystatus_log_debug(
+ 		"memorystatus: setting memlimit for %s [%d], "
+ 		"Active(%dMB %s), Inactive(%dMB, %s)\n",

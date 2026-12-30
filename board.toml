@@ -317,7 +317,9 @@ artwork-scale-factor = 2
 sleep-disabled = 1
 # Qualcomm Gunyah runs at EL2; no Apple PMGR or SEP present.
 vmm-present = 1
-"kern.maxvnodes" = 78848
+# Lowered from 78848 to 32768 for 8 GB liuqin (~4 KiB wired/vnode; saves ~110-180 MiB wired
+# while staying well above desktop active vnodes; matches UniXNU-sheng/board.toml:144).
+"kern.maxvnodes" = 32768
 
 [adt.chosen.u32]
 # SM8475 has no Apple CTRR hardware.
