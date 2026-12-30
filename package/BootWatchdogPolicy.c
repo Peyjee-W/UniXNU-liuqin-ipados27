@@ -23,6 +23,9 @@ static const char policy_tail[]="</dict></plist>\n";
 // cycle of synchronous XPC waits the isolation work found. Labels are the ones in the target's own LaunchDaemons.
 static const char lite_jobs[]=
  "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,"
+ // Live Build #7/8 tuning: disable fskitd (-536870911 loop) and aonsensed (no Apple AON hardware);
+ // keep com.apple.thermalmonitord and com.apple.lskdd enabled so SystemConfiguration/IOKit quiesce and Settings/Wi-Fi stay healthy.
+ "com.apple.filesystems.fskitd,com.apple.aonsensed,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
@@ -60,7 +63,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 disable-job
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 gpu-pool=0"
 #endif
     ;
-static char policy[2048],jobs[200];
+static char policy[4096],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
 // setup=1 or data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.

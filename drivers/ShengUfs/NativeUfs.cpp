@@ -10,6 +10,7 @@
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
 #include <libkern/crypto/sha2.h>
@@ -2919,8 +2920,45 @@ static void discardPendingWindow (unsigned index)
   device->release ();
 }
 
+static bool bsdDisk0Exists ()
+{
+  OSDictionary *matching = IOService::serviceMatching ("IOMedia");
+  OSDictionary *properties = OSDictionary::withCapacity (1);
+  OSString *wanted = OSString::withCString ("disk0");
+  bool found = false;
+  if (matching && properties && wanted && properties->setObject (kIOBSDNameKey, wanted) &&
+      matching->setObject ("IOPropertyMatch", properties)) {
+    OSIterator *iterator = IOService::getMatchingServices (matching);
+    if (iterator) {
+      found = iterator->getNextObject () != nullptr;
+      iterator->release ();
+    }
+  }
+  OSSafeReleaseNULL (wanted);
+  OSSafeReleaseNULL (properties);
+  OSSafeReleaseNULL (matching);
+  return found;
+}
+
+static void waitForDataDisk0 ()
+{
+  IORegistryEntry *map = IORegistryEntry::fromPath ("/chosen/memory-map", gIODTPlane);
+  const bool hasDataSeed = map && (map->getProperty ("PackedRAMDisk") || map->getProperty ("RAMDisk"));
+  OSSafeReleaseNULL (map);
+  if (!hasDataSeed) return;
+  for (unsigned tick = 0; tick < 300; ++tick) {
+    if (bsdDisk0Exists ()) {
+      IOLog ("NativeUfs: Data disk claimed disk0 after %u ms\n", tick * 10u);
+      return;
+    }
+    IOSleep (10);
+  }
+  IOLog ("NativeUfs: timed out waiting 3000 ms for Data disk0, publishing root windows anyway\n");
+}
+
 static void publishThread (void *, wait_result_t)
 {
+  waitForDataDisk0 ();
   struct Operations {
     bool start (unsigned index) {
       NativeUfsBlock *device = gPendingDevice[index];

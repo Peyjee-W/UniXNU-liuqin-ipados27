@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8597,6 +8597,60 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8597,6 +8597,129 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
  	    "/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver", "/System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Info.plist",
  	    &native_gpu_addon4_stage, &native_gpu_addon4_status);
@@ -58,6 +58,75 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		    bt_xpc_point, sizeof(bt_xpc_point), "/System/Library/xpc/launchd.plist", "/System/Library/xpc/launchd.plist", &bt_xpc_stage, &bt_xpc_status);
 +		printf("[bluetooth-runtime] library=%d/%d executables=%d/%d xpc=%d/%d\n",
 +		    bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status, bt_xpc_stage, bt_xpc_status);
++	}
++	/* One-time purge of stale on-disk icon caches (e.g. transparent 56 px Settings icons
++	 * rendered on earlier GPU-backed iconservicesagent boots before FORCE_SOFTWARE_RENDERER=1). */
++	{
++		static const char ic_marker[] = "/private/var/ngpu/icon-cache-rebuilt-2";
++		static const char *const ic_dirs[] = {
++			"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
++			"/private/var/mobile/Library/Caches/com.apple.IconsCache",
++			"/private/var/mobile/Library/Caches/com.apple.iconservices.store",
++			"/Library/Caches/com.apple.iconservices.store",
++		};
++		vfs_context_t ic_ctx = vfs_context_current();
++		vnode_t ic_mvp = NULLVP;
++		if (!vnode_lookup(ic_marker, 0, &ic_mvp, ic_ctx)) {
++			vnode_put(ic_mvp);
++		} else {
++			int ic_removed = 0;
++			char *ic_buf = kalloc_data(4096, Z_WAITOK);
++			char *ic_path = kalloc_data(512, Z_WAITOK);
++			for (unsigned d = 0; ic_buf && ic_path && d < sizeof(ic_dirs) / sizeof(ic_dirs[0]); ++d) {
++				vnode_t dvp = NULLVP;
++				if (vnode_lookup(ic_dirs[d], 0, &dvp, ic_ctx) != 0) {
++					continue;
++				}
++				uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++				int eof = 0;
++				while (uio && !eof) {
++					uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++					uio_addiov(uio, CAST_USER_ADDR_T(ic_buf), 4096);
++					int entries = 0;
++					if (VNOP_READDIR(dvp, uio, 0, &eof, &entries, ic_ctx) != 0) {
++						break;
++					}
++					const size_t used = 4096 - (size_t)uio_resid(uio);
++					if (!used) {
++						break;
++					}
++					for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
++						const struct dirent *ent = (const struct dirent *)(ic_buf + at);
++						if (!ent->d_reclen) {
++							break;
++						}
++						if (ent->d_namlen > 0 && ent->d_namlen < 200 &&
++						    !(ent->d_namlen == 1 && ent->d_name[0] == '.') &&
++						    !(ent->d_namlen == 2 && ent->d_name[0] == '.' && ent->d_name[1] == '.')) {
++							snprintf(ic_path, 512, "%s/%.*s", ic_dirs[d], (int)ent->d_namlen, ent->d_name);
++							struct unlink_args req = {.path = scratch + 0xc00};
++							int32_t res = 0;
++							if (!copyout(ic_path, req.path, strlen(ic_path) + 1) && !unlink(p, &req, &res)) {
++								ic_removed++;
++							}
++						}
++						at += ent->d_reclen;
++					}
++				}
++				if (uio) {
++					uio_free(uio);
++				}
++				vnode_put(dvp);
++			}
++			if (ic_path) {
++				kfree_data(ic_path, 512);
++			}
++			if (ic_buf) {
++				kfree_data(ic_buf, 4096);
++			}
++			(void)native_gpu_addon_write(ic_marker, (const uint8_t *)"1\n", 2, 0644, ic_ctx);
++			printf("[liuqin-icon-cache] purged=%d\n", ic_removed);
++		}
 +	}
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);

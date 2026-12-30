@@ -319,6 +319,39 @@ if 'directBootStride' not in nld_text:
     else:
         print('note: skipping legacy DPU direct-scanout patch (upstream GopFramebuffer refactored; dpu-scanout=0 on liuqin)')
 
+# Disable vc-text=1 framebuffer text mirroring once WindowServer presents its first swap so
+# kernel printf lines stop drawing over the live iPadOS desktop (defined in osfmk/console/serial_console.c).
+import re as _re
+nld_text = nld_path.read_text()
+if 'vc_console_mirror_disable' not in nld_text:
+    nld_patched = False
+    for method_name in ('completeCurrentSwap', 'kickSwapQueue'):
+        pat = _re.compile(rf'(void\s+(?:NativeLegacyDisplay::)?{method_name}\s*\([^)]*\)(?:\s+override)?\s*\{{)')
+        if pat.search(nld_text):
+            nld_text = 'extern "C" void vc_console_mirror_disable(void);\n' + nld_text
+            nld_text = pat.sub(
+                r'\1\n        static bool vcMirrorOff = false;\n'
+                r'        if (!vcMirrorOff) { vcMirrorOff = true; vc_console_mirror_disable(); }',
+                nld_text,
+                count=1,
+            )
+            nld_path.write_text(nld_text)
+            print(f'patched NativeLegacyDisplay::{method_name} to call vc_console_mirror_disable()')
+            nld_patched = True
+            break
+    if not nld_patched and 'sheng-fb: copy' in nld_text:
+        nld_text = 'extern "C" void vc_console_mirror_disable(void);\n' + nld_text
+        nld_text = nld_text.replace(
+            'printf("sheng-fb: copy',
+            'vc_console_mirror_disable(); printf("sheng-fb: copy',
+            1,
+        )
+        nld_path.write_text(nld_text)
+        print('patched NativeLegacyDisplay copy path to call vc_console_mirror_disable()')
+        nld_patched = True
+    if not nld_patched:
+        print('note: relying on LegacyDisplaySupport27 boot_progress_*_scanout for vc_console_mirror_disable()')
+
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
 
@@ -508,8 +541,10 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
 // The board diagnostic page is not drawn on iPadOS 27: the keystore service's extension rows go nowhere.
 extern "C" {char boot_progress_ext[8][48];}
 // No boot progress animation runs on iPadOS 27: the scanout is always free and no pulse anchors to the framebuffer.
-extern "C" int boot_progress_prepare_scanout(void) {return 1;}
-extern "C" void boot_progress_cancel_scanout(void) {}
+// Shut off vc-text=1 framebuffer console text the moment NativeLegacyDisplay claims scanout for WindowServer.
+extern "C" void vc_console_mirror_disable(void);
+extern "C" int boot_progress_prepare_scanout(void) {vc_console_mirror_disable(); return 1;}
+extern "C" void boot_progress_cancel_scanout(void) {vc_console_mirror_disable();}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
 // Optional GPU/DPU/trace symbols: hidden weak no-op defaults so ld emits zero chained fixup imports.

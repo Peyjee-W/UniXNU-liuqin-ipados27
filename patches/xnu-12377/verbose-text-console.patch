@@ -1,25 +1,43 @@
 The kernel log on the screen of a boot: vc-text=1 draws the console as text on the boot framebuffer and
 mirrors it with the serial console. DarwinBoot reports a graphics console, so without it the kernel only
 draws the boot progress bar. v_display stays set for a later display driver.
+Once WindowServer presents its first frame (NativeLegacyDisplay calls vc_console_mirror_disable()),
+both mirroring and direct VC_CONS_OPS framebuffer text writes stop so kernel prints no longer overlay the desktop.
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -137,6 +137,10 @@
+@@ -137,6 +137,20 @@
  SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
  #endif
  
 +/* vc-text=1 (pe_init.c): also write each console character to the other console. */
 +extern bool console_mirror;
 +bool console_mirror = false;
++static bool vc_console_fb_quiet = false;
++
++/* Called by NativeLegacyDisplay on first WindowServer frame so boot text stops overlaying the desktop. */
++extern void vc_console_mirror_disable(void);
++void
++vc_console_mirror_disable(void)
++{
++	console_mirror = false;
++	vc_console_fb_quiet = true;
++}
 +
  LCK_GRP_DECLARE(console_lck_grp, "console");
  
  /* If the NMI string is entered into the console, the system will enter the debugger. */
-@@ -263,6 +267,9 @@
+@@ -263,6 +277,14 @@
  	}
  
- 	cons_ops[idx].putc(c, poll);
+-	cons_ops[idx].putc(c, poll);
++	if (!(vc_console_fb_quiet && idx == VC_CONS_OPS)) {
++		cons_ops[idx].putc(c, poll);
++	}
 +	if (console_mirror) {
-+		cons_ops[idx == SERIAL_CONS_OPS ? VC_CONS_OPS : SERIAL_CONS_OPS].putc(c, poll);
++		uint32_t other = (idx == SERIAL_CONS_OPS ? VC_CONS_OPS : SERIAL_CONS_OPS);
++		if (!(vc_console_fb_quiet && other == VC_CONS_OPS)) {
++			cons_ops[other].putc(c, poll);
++		}
 +	}
  }
  
