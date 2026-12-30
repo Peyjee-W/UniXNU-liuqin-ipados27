@@ -525,6 +525,9 @@ extern "C" __attribute__((weak, visibility("hidden"))) bool native_adreno_fences
     if (detail) {detail[0] = 0; detail[1] = 0; detail[2] = 0;}
     return true;
 }
+extern "C" __attribute__((weak, visibility("hidden"))) IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+extern "C" __attribute__((weak, visibility("hidden"))) IOReturn qcom_dsi_backlight_set_level(int32_t level_q16) {return sheng_backlight_set_level(level_q16);}
+extern "C" __attribute__((weak, visibility("hidden"))) IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
 extern "C" __attribute__((weak, visibility("hidden"))) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) {return 0;}
 extern "C" __attribute__((weak, visibility("hidden"))) volatile uint32_t native_ufs_dpu_state = 0;
 extern "C" __attribute__((weak, visibility("hidden"))) int native_gpu_trace_enabled(void) {return 0;}
