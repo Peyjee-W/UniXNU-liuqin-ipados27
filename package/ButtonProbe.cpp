@@ -41,6 +41,9 @@ extern "C" int sheng_buttons_sleep_check(void);
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" volatile int32_t native_backlight_stats[8] __attribute__((weak_import));
+extern "C" volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern "C" volatile int32_t native_charger_online_hold __attribute__((weak_import));
+extern "C" void native_charger_kick_refresh(void) __attribute__((weak_import));
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
@@ -254,18 +257,29 @@ void buttonsThread(void *, wait_result_t) {
     static ls_state_t gSleepState;
     unsigned psleep = 0;
     if (PE_parse_boot_argn("platform-sleep", &psleep, sizeof psleep) && psleep == 1) {
-        unsigned wifiWow = 0, wifiAspm = 0;
+        unsigned wifiWow = 0, wifiAspm = 0, usbAllowSleep = 0;
         PE_parse_boot_argn("wifi-wow", &wifiWow, sizeof wifiWow);
         PE_parse_boot_argn("wifi-aspm", &wifiAspm, sizeof wifiAspm);
+        PE_parse_boot_argn("usb-allow-sleep", &usbAllowSleep, sizeof usbAllowSleep);
         const bool enableWifiWake = (wifiWow != 0) || ((wifiAspm & 4u) != 0);
-        static const uint32_t kWakeSpisPower[1] = { 513u };              // SPMI arbiter (PMIC PON power key)
-        static const uint32_t kWakeSpisWifi[3]  = { 513u, 172u, 173u };  // + PCIe0 SPI 140/141 (QCA6490 MSI)
+        const bool enableAdspWake = (usbAllowSleep == 0);
+        static const uint32_t kWakeSpisPower[1]     = { 513u };                   // SPMI arbiter (PMIC PON power key)
+        static const uint32_t kWakeSpisPowerAdsp[2] = { 513u, 261u };             // + ADSP IPCC SPI 229 (PMIC GLINK charger attach)
+        static const uint32_t kWakeSpisWifi[3]      = { 513u, 172u, 173u };       // + PCIe0 SPI 140/141 (QCA6490 MSI)
+        static const uint32_t kWakeSpisWifiAdsp[4]  = { 513u, 261u, 172u, 173u }; // + ADSP IPCC + PCIe0 MSI
         auto nullRd = [](void *, uint32_t) -> uint32_t { return 0u; };
         auto nullWr = [](void *, uint32_t, uint32_t) -> void {};
         ss_mmio_t io = { nullptr, nullRd, nullWr };
         // M2/M3 keeps SS_F_OBSERVE: GIC already masks TLMM INTID 240, so zero TLMM writes are needed.
         ls_init(&gSleepState, io, SS_F_OBSERVE, sheng_buttons_sleep_check);
         if (enableWifiWake) ls_enable_wifi_wake(&gSleepState, 172u, 173u);
+        if (enableAdspWake) {
+            ls_enable_adsp_wake(&gSleepState, 261u);
+            ls_set_usb_active(&gSleepState, []() -> int {
+                return ((&native_charger_online_hold && __atomic_load_n(&native_charger_online_hold, __ATOMIC_ACQUIRE) != 0) ||
+                        (&native_charger_stats && native_charger_stats[0] > 0)) ? 1 : 0;
+            });
+        }
         static struct armcpu_sleep_board kBoard = {
             []() {
                 ls_prepare(&gSleepState);
@@ -275,7 +289,11 @@ void buttonsThread(void *, wait_result_t) {
                 __asm__ volatile("dsb sy" ::: "memory");
             },
             [](uint32_t intid) -> int {
+                const uint32_t prevAdsp = gSleepState.wake_adsp;
                 int w = ls_should_wake(&gSleepState, intid);
+                if (w && gSleepState.wake_adsp != prevAdsp && &native_charger_online_hold) {
+                    __atomic_store_n(&native_charger_online_hold, 1, __ATOMIC_RELEASE);
+                }
                 native_sleep_board_stats[3] = gSleepState.wake_power;
                 native_sleep_board_stats[4] = gSleepState.reject_other_intid;
                 native_sleep_board_stats[5] = gSleepState.reject_spmi_not_power;
@@ -291,28 +309,38 @@ void buttonsThread(void *, wait_result_t) {
             },
             kWakeSpisPower, 1u, nullptr, 0u
         };
-        if (enableWifiWake) {
+        if (enableWifiWake && enableAdspWake) {
+            kBoard.wake_spis = kWakeSpisWifiAdsp;
+            kBoard.wake_spi_count = 4u;
+        } else if (enableWifiWake) {
             kBoard.wake_spis = kWakeSpisWifi;
             kBoard.wake_spi_count = 3u;
+        } else if (enableAdspWake) {
+            kBoard.wake_spis = kWakeSpisPowerAdsp;
+            kBoard.wake_spi_count = 2u;
         }
         if (&armcpu_sleep_register) {
             int rc = armcpu_sleep_register(&kBoard);
             native_sleep_board_stats[0] = (rc == 0) ? 1u : (uint32_t)(0x80000000u | (uint32_t)rc);
-            if (enableWifiWake) {
-                IOLog("liuqin-sleep: register wake_spis={513,172,173} wifi_wow=1 obs=1 rc=%d\n", rc);
-            } else {
-                IOLog("liuqin-sleep: register wake_spis={513} obs=1 rc=%d\n", rc);
-            }
+            IOLog("liuqin-sleep: register wake_spis_cnt=%u adsp_wake=%u wifi_wow=%u usb_guard=%u obs=1 rc=%d\n",
+                  kBoard.wake_spi_count, enableAdspWake ? 1u : 0u,
+                  enableWifiWake ? 1u : 0u, enableAdspWake ? 1u : 0u, rc);
         } else {
             native_sleep_board_stats[0] = 0x800000ffu;
         }
     }
-    uint32_t lastWifiWake = 0;
+    uint32_t lastWifiWake = 0, lastAdspWake = 0;
     for (;;) {
         const uint32_t curWifiWake = gSleepState.wake_wifi;
         if (curWifiWake != lastWifiWake) {
             lastWifiWake = curWifiWake;
             IOLog("liuqin-sleep: woke by wifi intid=%u total=%u\n", gSleepState.last_intid, curWifiWake);
+        }
+        const uint32_t curAdspWake = gSleepState.wake_adsp;
+        if (curAdspWake != lastAdspWake) {
+            lastAdspWake = curAdspWake;
+            if (&native_charger_kick_refresh) native_charger_kick_refresh();
+            IOLog("liuqin-sleep: woke by adsp intid=%u total=%u\n", gSleepState.last_intid, curAdspWake);
         }
         uint32_t mask = pressed();
         if (hallOk) {

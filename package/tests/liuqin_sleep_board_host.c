@@ -99,6 +99,12 @@ static void test_m2_observe_zero_writes(void)
     CHECK(ls_should_wake(&st, 513u) == 1);
     CHECK(st.wake_power == 1);
 
+    /* ADSP IPCC 261 wakes only when enabled. */
+    CHECK(ls_should_wake(&st, 261u) == 0);
+    ls_enable_adsp_wake(&st, 261u);
+    CHECK(ls_should_wake(&st, 261u) == 1);
+    CHECK(st.wake_adsp == 1);
+
     ls_restore(&st);
     CHECK(st.armed == 0);
     CHECK(st.last_restored == 2);

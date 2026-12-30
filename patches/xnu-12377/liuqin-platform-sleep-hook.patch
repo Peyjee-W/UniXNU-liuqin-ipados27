@@ -1,6 +1,16 @@
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -8501,8 +8501,9 @@
+@@ -7809,7 +7809,8 @@
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
+-		if (gSleepDisabledFlag) {
++		extern volatile int32_t native_charger_online_hold;
++		if (gSleepDisabledFlag || native_charger_online_hold != 0) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+ 		}
+@@ -8501,8 +8502,9 @@
  
  			if (PE_get_default("sleep-disabled", &gSleepDisabledFlag, sizeof(gSleepDisabledFlag))) {
  				DLOG("Setting gSleepDisabledFlag to %u from device tree\n", gSleepDisabledFlag);

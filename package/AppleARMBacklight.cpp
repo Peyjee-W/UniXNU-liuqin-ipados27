@@ -680,9 +680,11 @@ extern "C" void sheng_backlight_lid(bool closed) {
 // and restores lastLitLevel on every wake.
 extern "C" void liuqin_display_standby_notify(bool off);
 extern "C" void liuqin_gpu_display_notify(bool off) __attribute__((weak_import));
+extern "C" void sheng_battery_panel_blank(int blank) __attribute__((weak_import));
 extern "C" void sheng_display_standby_notify(bool off) {
     const uint32_t next = off ? 1u : 0u;
     __atomic_store_n(&native_legacy_panel_off, next, __ATOMIC_RELEASE);
+    if (&sheng_battery_panel_blank) sheng_battery_panel_blank(off ? 1 : 0);
     if (__atomic_exchange_n(&gDisplayBlanked, next, __ATOMIC_ACQ_REL) == next) return;
     IOLog("liuqin backlight: display %s, panel %s\n", off ? "blanked" : "active", off ? "dark" : "restored");
     if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);

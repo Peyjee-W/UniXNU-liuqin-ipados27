@@ -85,7 +85,9 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
             const uint32_t status = ucsi_get32(buffer + kUcsiOffMessageIn);
             const int connected = (status >> 19) & 1;
             const int connect_change = (status >> 14) & 1;
-            if (!u->status_valid || connected != u->connected || (connect_change && !u->connect_change_latched)) {
+            /* Only advance connection_generation on real attach/detach transitions so SM8475 PPM
+             * PPS/contract status notifications cannot restart MiPPS auth while connected stays 1. */
+            if (!u->status_valid || connected != u->connected) {
                 u->connection_generation++;
                 u->data_host_requested = u->data_host_error = 0;
             }
