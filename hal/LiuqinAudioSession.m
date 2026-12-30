@@ -6,6 +6,7 @@
 //    WebKit's 4096-frame (85.33 ms) request does not exceed XNU's 50 ms RT quantum on
 //    the 19.2 MHz board timer (which caused AQMEIO 3.0s timeout & AudioQueue -66681).
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -388,12 +389,233 @@ static void liuqinTryInstallSpringBoardFullscreenFix(void) {
     pthread_mutex_unlock(&gLiuqinHookMu);
 }
 
+static int gLiuqinBTHookDone = 0;
+static dispatch_queue_t gLiuqinBTQueue = nil;
+static NSMutableSet<NSString *> *gLiuqinKnownBTRoutes = nil;
+static BOOL gLiuqinBTSeeded = NO;
+static BOOL gLiuqinBTPending = NO;
+
+static NSString *liuqinSymString(const char *sym, NSString *fallback) {
+    CFStringRef *p = (CFStringRef *)dlsym(RTLD_DEFAULT, sym);
+    if (p && *p) return (__bridge NSString *)(*p);
+    return fallback;
+}
+
+static NSString *liuqinRouteString(NSDictionary *route, NSString *key) {
+    if (![route isKindOfClass:[NSDictionary class]] || !key) return nil;
+    id v = route[key];
+    return [v isKindOfClass:[NSString class]] ? (NSString *)v : nil;
+}
+
+static BOOL liuqinIsBluetoothA2DPRoute(NSDictionary *route, NSString *uidKey, NSString *nameKey) {
+    NSString *uid = liuqinRouteString(route, uidKey);
+    NSString *name = liuqinRouteString(route, nameKey);
+    if (uid && [uid hasSuffix:@"-tacl"]) return YES;
+    if (name && ([name isEqualToString:@"HeadphonesBT"] ||
+                 [name isEqualToString:@"BluetoothA2DPOutput"] ||
+                 [name isEqualToString:@"BluetoothLE"])) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL liuqinIsShengSpeakerRoute(NSDictionary *route, NSString *uidKey, NSString *nameKey) {
+    if (!route) return YES;
+    NSString *uid = liuqinRouteString(route, uidKey);
+    NSString *name = liuqinRouteString(route, nameKey);
+    if (uid && [uid isEqualToString:@"ShengAudioDevice"]) return YES;
+    if (name && [name isEqualToString:@"Speaker"]) return YES;
+    return NO;
+}
+
+static NSArray *liuqinFetchPickableRoutes(id ctrl, NSString *pickableAttr) {
+    SEL selForCat = sel_registerName("pickableRoutesForCategory:");
+    if ([ctrl respondsToSelector:selForCat]) {
+        id res = ((id (*)(id, SEL, id))objc_msgSend)(ctrl, selForCat, @"Audio/Video");
+        if ([res isKindOfClass:[NSArray class]] && [(NSArray *)res count] > 0) {
+            return (NSArray *)res;
+        }
+    }
+    SEL selAttr = sel_registerName("attributeForKey:");
+    if (pickableAttr && [ctrl respondsToSelector:selAttr]) {
+        id res = ((id (*)(id, SEL, id))objc_msgSend)(ctrl, selAttr, pickableAttr);
+        if ([res isKindOfClass:[NSArray class]]) return (NSArray *)res;
+    }
+    return nil;
+}
+
+static id liuqinSharedAVSystemController(void) {
+    Class cls = objc_getClass("AVSystemController");
+    if (!cls) return nil;
+    SEL selShared = sel_registerName("sharedAVSystemController");
+    if (![cls respondsToSelector:selShared]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(cls, selShared);
+}
+
+static void liuqinSubscribeAVSystemNotifications(id ctrl) {
+    NSString *subAttr = liuqinSymString("AVSystemController_SubscribeToNotificationsAttribute",
+                                        @"AVSystemController_SubscribeToNotificationsAttribute");
+    NSString *pickNotif = liuqinSymString("AVSystemController_PickableRoutesDidChangeNotification",
+                                          @"AVSystemController_PickableRoutesDidChangeNotification");
+    NSString *diedNotif = liuqinSymString("AVSystemController_ServerConnectionDiedNotification",
+                                          @"AVSystemController_ServerConnectionDiedNotification");
+    SEL selSetAttr = sel_registerName("setAttribute:forKey:error:");
+    if (![ctrl respondsToSelector:selSetAttr]) return;
+    NSError * __autoreleasing err = nil;
+    NSArray *list = @[pickNotif, diedNotif];
+    BOOL ok = ((BOOL (*)(id, SEL, id, id, NSError * __autoreleasing *))objc_msgSend)(ctrl, selSetAttr, list, subAttr, &err);
+    os_log_error(OS_LOG_DEFAULT, "LiuqinAudioSession: BUG-012 subscribed AVSystemController notifications ok=%d err=%{public}@",
+                 ok ? 1 : 0, err ? [err localizedDescription] : @"none");
+}
+
+static void liuqinHandlePickableRoutesUpdate(BOOL isSeed) {
+    id ctrl = liuqinSharedAVSystemController();
+    if (!ctrl) return;
+    NSString *pickableAttr = liuqinSymString("AVSystemController_PickableRoutesAttribute",
+                                             @"AVSystemController_PickableRoutesAttribute");
+    NSString *pickedAttr = liuqinSymString("AVSystemController_PickedRouteAttribute",
+                                           @"AVSystemController_PickedRouteAttribute");
+    NSString *uidKey = liuqinSymString("AVSystemController_RouteDescriptionKey_RouteUID", @"RouteUID");
+    NSString *nameKey = liuqinSymString("AVSystemController_RouteDescriptionKey_AVAudioRouteName", @"AVAudioRouteName");
+    NSString *pickedKey = liuqinSymString("AVSystemController_RouteDescriptionKey_RouteCurrentlyPicked", @"RouteCurrentlyPicked");
+
+    NSArray *routes = liuqinFetchPickableRoutes(ctrl, pickableAttr);
+    if (!routes) return;
+
+    NSMutableSet<NSString *> *currentBT = [NSMutableSet set];
+    NSDictionary *newBTRoute = nil;
+    NSString *newBTUID = nil;
+    NSDictionary *currentPicked = nil;
+
+    for (id item in routes) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *d = (NSDictionary *)item;
+        id pickedVal = d[pickedKey];
+        if ([pickedVal respondsToSelector:@selector(boolValue)] && [pickedVal boolValue]) {
+            currentPicked = d;
+        }
+        if (liuqinIsBluetoothA2DPRoute(d, uidKey, nameKey)) {
+            NSString *uid = liuqinRouteString(d, uidKey);
+            NSString *key = uid ? uid : liuqinRouteString(d, nameKey);
+            if (!key) continue;
+            [currentBT addObject:key];
+            if (gLiuqinBTSeeded && ![gLiuqinKnownBTRoutes containsObject:key] && !newBTRoute) {
+                newBTRoute = d;
+                newBTUID = key;
+            }
+        }
+    }
+
+    if (isSeed || !gLiuqinBTSeeded) {
+        gLiuqinKnownBTRoutes = [currentBT mutableCopy];
+        gLiuqinBTSeeded = YES;
+        os_log_error(OS_LOG_DEFAULT, "LiuqinAudioSession: BUG-012 seeded BT routes=%{public}@ picked=%{public}@/%{public}@ (total=%lu)",
+                     [gLiuqinKnownBTRoutes allObjects],
+                     liuqinRouteString(currentPicked, nameKey) ?: @"nil",
+                     liuqinRouteString(currentPicked, uidKey) ?: @"nil",
+                     (unsigned long)[routes count]);
+        return;
+    }
+
+    gLiuqinKnownBTRoutes = [currentBT mutableCopy];
+
+    if (!newBTRoute) return;
+
+    NSString *pickedName = liuqinRouteString(currentPicked, nameKey);
+    NSString *pickedUID = liuqinRouteString(currentPicked, uidKey);
+    if (!liuqinIsShengSpeakerRoute(currentPicked, uidKey, nameKey)) {
+        os_log_error(OS_LOG_DEFAULT, "LiuqinAudioSession: BUG-012 skip auto-route BT %{public}@ (current=%{public}@/%{public}@)",
+                     newBTUID ?: @"nil", pickedName ?: @"nil", pickedUID ?: @"nil");
+        return;
+    }
+
+    SEL selSetAttr = sel_registerName("setAttribute:forKey:error:");
+    if (![ctrl respondsToSelector:selSetAttr]) return;
+    NSError * __autoreleasing err = nil;
+    BOOL ok = ((BOOL (*)(id, SEL, id, id, NSError * __autoreleasing *))objc_msgSend)(ctrl, selSetAttr, newBTRoute, pickedAttr, &err);
+    os_log_error(OS_LOG_DEFAULT, "LiuqinAudioSession: BUG-012 auto-route BT %{public}@ (from %{public}@/%{public}@) ok=%d err=%{public}@",
+                 newBTUID ?: @"nil", pickedName ?: @"nil", pickedUID ?: @"nil",
+                 ok ? 1 : 0, err ? [err localizedDescription] : @"none");
+}
+
+static void liuqinSchedulePickableRoutesUpdate(void) {
+    if (!gLiuqinBTQueue) return;
+    dispatch_async(gLiuqinBTQueue, ^{
+        if (gLiuqinBTPending) return;
+        gLiuqinBTPending = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC)), gLiuqinBTQueue, ^{
+            gLiuqinBTPending = NO;
+            liuqinHandlePickableRoutesUpdate(NO);
+        });
+    });
+}
+
+static void liuqinSetupBTAutoRouteOnQueue(void) {
+    id ctrl = liuqinSharedAVSystemController();
+    if (!ctrl) {
+        os_log_error(OS_LOG_DEFAULT, "LiuqinAudioSession: BUG-012 AVSystemController unavailable");
+        return;
+    }
+    NSString *pickNotif = liuqinSymString("AVSystemController_PickableRoutesDidChangeNotification",
+                                          @"AVSystemController_PickableRoutesDidChangeNotification");
+    NSString *diedNotif = liuqinSymString("AVSystemController_ServerConnectionDiedNotification",
+                                          @"AVSystemController_ServerConnectionDiedNotification");
+
+    liuqinSubscribeAVSystemNotifications(ctrl);
+
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:pickNotif object:nil queue:nil usingBlock:^(NSNotification *note) {
+        (void)note;
+        liuqinSchedulePickableRoutesUpdate();
+    }];
+    [nc addObserverForName:diedNotif object:nil queue:nil usingBlock:^(NSNotification *note) {
+        (void)note;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), gLiuqinBTQueue, ^{
+            id fresh = liuqinSharedAVSystemController();
+            if (fresh) {
+                liuqinSubscribeAVSystemNotifications(fresh);
+                liuqinHandlePickableRoutesUpdate(YES);
+            }
+        });
+    }];
+
+    liuqinHandlePickableRoutesUpdate(YES);
+}
+
+static void liuqinTryInstallSpringBoardBTAutoRoute(void) {
+    pthread_mutex_lock(&gLiuqinHookMu);
+    if (gLiuqinBTHookDone) {
+        pthread_mutex_unlock(&gLiuqinHookMu);
+        return;
+    }
+    NSString *procName = [[NSProcessInfo processInfo] processName];
+    if (![procName isEqualToString:@"SpringBoard"]) {
+        gLiuqinBTHookDone = 1;
+        pthread_mutex_unlock(&gLiuqinHookMu);
+        return;
+    }
+    Class ctrlCls = objc_getClass("AVSystemController");
+    if (!ctrlCls) {
+        pthread_mutex_unlock(&gLiuqinHookMu);
+        return;
+    }
+    gLiuqinKnownBTRoutes = [NSMutableSet set];
+    gLiuqinBTQueue = dispatch_queue_create("org.unixnu.liuqin.bt-autoroute", DISPATCH_QUEUE_SERIAL);
+    gLiuqinBTHookDone = 1;
+    os_log_error(OS_LOG_DEFAULT, "LiuqinAudioSession: BUG-012 SpringBoard BT auto-route armed");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), gLiuqinBTQueue, ^{
+        liuqinSetupBTAutoRouteOnQueue();
+    });
+    pthread_mutex_unlock(&gLiuqinHookMu);
+}
+
 static void liuqinOnImageAdded(const struct mach_header *mh, intptr_t slide) {
     (void)mh;
     (void)slide;
     if (!gLiuqinHookDone) liuqinTryInstallHook();
     if (!gLiuqinClassicHookDone) liuqinTryInstallClassicModeFix();
     if (!gLiuqinSBHookDone) liuqinTryInstallSpringBoardFullscreenFix();
+    if (!gLiuqinBTHookDone) liuqinTryInstallSpringBoardBTAutoRoute();
 }
 
 __attribute__((constructor))
@@ -401,7 +623,8 @@ static void liuqinAudioSessionInit(void) {
     liuqinTryInstallHook();
     liuqinTryInstallClassicModeFix();
     liuqinTryInstallSpringBoardFullscreenFix();
-    if (!gLiuqinHookDone || !gLiuqinClassicHookDone || !gLiuqinSBHookDone) {
+    liuqinTryInstallSpringBoardBTAutoRoute();
+    if (!gLiuqinHookDone || !gLiuqinClassicHookDone || !gLiuqinSBHookDone || !gLiuqinBTHookDone) {
         _dyld_register_func_for_add_image(liuqinOnImageAdded);
     }
 }
