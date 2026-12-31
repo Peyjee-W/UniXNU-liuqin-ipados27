@@ -21,7 +21,7 @@ kit = "sheng"
 # /data reports 58,973,179 f2fs blocks; the 512-block difference is f2fs's own
 # metadata, not a smaller partition, so the GPT end above is the value to use.
 first_lba = 2758144
-last_lba = 61731834
+last_lba = 30491642
 lba_bytes = 4096
 
 [components]
