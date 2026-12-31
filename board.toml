@@ -21,7 +21,7 @@ kit = "sheng"
 # /data reports 58,973,179 f2fs blocks; the 512-block difference is f2fs's own
 # metadata, not a smaller partition, so the GPT end above is the value to use.
 first_lba = 2758144
-last_lba = 61731834
+last_lba = 30491642
 lba_bytes = 4096
 
 [components]
@@ -206,7 +206,7 @@ kernel_args = [
   "offline-hid-home=1",
   "touch=4",
   "touch-hid=1",
-  "touch-fw=1",
+  "touch-fw=0",
   "buttons=1",
   "backlight=1",
   "cpufreq=4",
@@ -251,7 +251,7 @@ kernel_args = [
 tool = "scripts/build-boot-runtime.py"
 target = "ios27"
 build = "24A446"
-data_gib = 200
+data_gib = 80
 skip_setup = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 wallpapers = ["ipados27", "ipados27-floating"]
